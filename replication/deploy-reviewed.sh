@@ -19,27 +19,12 @@ exec 8>/run/lock/surveyx-worker-release.lock
 flock -n 8 || { echo 'Another release is running'; exit 2; }
 [[ -f $guard && $(sha256sum "$guard" | cut -d ' ' -f 1) == "$guard_hash" ]] || { echo 'STOP: installed guard changed'; exit 2; }
 [[ -f $lock && ! -L $lock ]] || { echo 'STOP: operation lock missing or unexpected'; exit 2; }
-# Discover the unique loaded preflight unit invoking the reviewed guard.
-mapfile -t units < <(
- {
-  systemctl list-unit-files --type=service --no-legend --no-pager 'surveyx*'
-  systemctl list-units --all --type=service --plain --no-legend --no-pager 'surveyx*'
- } | awk '{print $1}' | grep -E '^surveyx[-A-Za-z0-9_.]*\.service$' | sort -u || true
-)
-matches=()
-for unit in "${units[@]}"; do
- [[ $(systemctl show "$unit" -p LoadState --value) == loaded ]] || continue
- raw=$(systemctl show "$unit" -p ExecStart --value)
- if [[ $unit != "$sync" && $raw == *"$guard"* && ( $unit == *preflight* || $raw == *preflight* ) ]]; then matches+=("$unit"); fi
+# Use the actual installed unit identified by the owner's service inventory.
+preflight=surveyx-mcp-production-check.service
+for unit in "$preflight" "$sync"; do
+ [[ $(systemctl show "$unit" -p LoadState --value) == loaded ]] || { echo "STOP: missing unit $unit"; exit 2; }
+ [[ $(systemctl show "$unit" -p ExecStart --value) == *"$guard"* ]] || { echo "STOP: guard mismatch for $unit"; exit 2; }
 done
-if [[ ${#matches[@]} != 1 ]]; then
- echo 'STOP: unable to uniquely identify the installed guarded preflight service.'
- printf 'Discovered service: %s\n' "${units[@]}"
- exit 2
-fi
-preflight=${matches[0]}
-[[ $(systemctl show "$sync" -p LoadState --value) == loaded ]] || { echo 'STOP: sync service missing'; exit 2; }
-[[ $(systemctl show "$sync" -p ExecStart --value) == *"$guard"* ]] || { echo 'STOP: sync guard mismatch'; exit 2; }
 echo "Verified preflight unit: $preflight"
 [[ $(docker node ls --format '{{.ID}}' | wc -l) == 1 ]]
 [[ $(docker service inspect --format '{{.Spec.Mode.Replicated.Replicas}}' "$service") == 1 ]]
