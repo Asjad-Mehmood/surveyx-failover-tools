@@ -1,0 +1,137 @@
+{
+  "format": 1,
+  "base_blob": "67a895065bcc54300f28cb634635f535c3d61f07",
+  "result_blob": "031060a20594a53b3eba6bb6d83bdb9af5158095",
+  "changes": [
+    {
+      "start": 49,
+      "remove": 0,
+      "insert": [
+        "function validDbEpoch(v: string | null): v is string {",
+        "  return typeof v === \"string\" && /^(0|[1-9][0-9]{0,18})$/.test(v) && BigInt(v) <= BigInt(\"9223372036854775807\");",
+        "}",
+        "",
+        "/** The mode lock is shared with sync.set_mode; hold it until the transaction commits. */",
+        "async function lockedMode(tx: Tx): Promise<string | null> {",
+        "  const r = await tx.$queryRawUnsafe<{value:string | null}[]>(`SELECT value FROM sync.meta WHERE key = 'mode' FOR SHARE`);",
+        "  return r[0]?.value ?? null;",
+        "}",
+        "",
+        "/** Never use the owner apply bypass against a promoted or replaced target. */",
+        "export async function lockReplicaForApply(tx: Tx, expected: {node: string; epoch: string}): Promise<void> {",
+        "  // Exclusive mode lock serializes replica applications, including retries",
+        "  // from a previous worker, before the de-duplication lookup.",
+        "  const r = await tx.$queryRawUnsafe<{value:string | null}[]>(`SELECT value FROM sync.meta WHERE key = 'mode' FOR UPDATE`);",
+        "  if (r[0]?.value !== \"replica\" || !expected.node || !validDbEpoch(expected.epoch) ||",
+        "      await meta(tx, \"node\") !== expected.node || await meta(tx, \"epoch\") !== expected.epoch)",
+        "    throw new SyncStop(\"refused\", \"target role, identity or epoch changed\");",
+        "  const pending = await tx.$queryRawUnsafe<{pending:boolean}[]>(`SELECT EXISTS(SELECT 1 FROM sync.journal) AS pending`);",
+        "  if (pending[0]?.pending !== false)",
+        "    throw new SyncStop(\"failed\", \"the replica has changes of its own; reconcile before syncing\");",
+        "}",
+        ""
+      ]
+    },
+    {
+      "start": 111,
+      "remove": 0,
+      "insert": [
+        "  if (!Number.isSafeInteger(lease) || lease <= 0 || lease > 86400)",
+        "    return {status:\"refused\",transactions:0,changes:0,bytes:0,batches:0,error:\"invalid sync lease duration\"};"
+      ]
+    },
+    {
+      "start": 127,
+      "remove": 1,
+      "insert": [
+        "    const sourceNode = await meta(source, \"node\");",
+        "    const sourceEpoch = await meta(source, \"epoch\");",
+        "    const targetNode = await meta(target, \"node\");",
+        "    const targetEpoch = await meta(target, \"epoch\");",
+        "    if (!sourceNode || !targetNode || sourceNode === targetNode ||",
+        "        !validDbEpoch(sourceEpoch) || !validDbEpoch(targetEpoch))",
+        "      throw new SyncStop(\"refused\", \"database identity or epoch missing or ambiguous\");",
+        "",
+        "    // A run may not silently extend an expired lease or keep applying after",
+        "    // its source identity changes. This is defense in depth, not a certified",
+        "    // cross-database fencing protocol.",
+        "    const renewInTx = async (tx: Tx) => {",
+        "      const mode = await lockedMode(tx);",
+        "      if (mode !== sm || (await meta(tx,\"node\")) !== sourceNode ||",
+        "          (await meta(tx,\"epoch\")) !== sourceEpoch)",
+        "        throw new SyncStop(\"refused\", \"source role, identity or epoch changed\");",
+        "      const n = await tx.$executeRawUnsafe(",
+        "        `UPDATE sync.meta SET value = $1 || '|' || (clock_timestamp() + make_interval(secs => $2))::text",
+        "           WHERE key = 'lock' AND split_part(value, '|', 1) = $1",
+        "             AND split_part(value, '|', 2)::timestamptz > clock_timestamp()`,",
+        "        holder, lease,",
+        "      );",
+        "      if (n !== 1) throw new SyncStop(\"busy\", \"sync run lease lost or expired\");",
+        "    };",
+        "    const renew = async () => source.$transaction(renewInTx);"
+      ]
+    },
+    {
+      "start": 165,
+      "remove": 0,
+      "insert": [
+        "      await renew();"
+      ]
+    },
+    {
+      "start": 213,
+      "remove": 1,
+      "insert": [
+        "        if (applied.length) await source.$transaction(async tx => {",
+        "          // Revalidate the source and keep the lease row locked through acknowledgement.",
+        "          // A stale runner leaves the journal intact; the target's receipt handles retry.",
+        "          await renewInTx(tx);",
+        "          await tx.$executeRawUnsafe(`DELETE FROM sync.journal WHERE txuuid = ANY ($1::uuid[])`, applied);",
+        "        });"
+      ]
+    },
+    {
+      "start": 219,
+      "remove": 0,
+      "insert": [
+        "          await renew();"
+      ]
+    },
+    {
+      "start": 220,
+      "remove": 0,
+      "insert": [
+        "            await lockReplicaForApply(tx, {node:targetNode,epoch:targetEpoch});"
+      ]
+    },
+    {
+      "start": 244,
+      "remove": 0,
+      "insert": [
+        "          if (err instanceof SyncStop) throw err;"
+      ]
+    },
+    {
+      "start": 257,
+      "remove": 5,
+      "insert": [
+        "      await renew();"
+      ]
+    },
+    {
+      "start": 265,
+      "remove": 4,
+      "insert": [
+        "    // Protect sequence repair with the same role lock.",
+        "    await renew();",
+        "    await target.$transaction(async tx => {",
+        "      await lockReplicaForApply(tx,{node:targetNode,epoch:targetEpoch});",
+        "      if (result.transactions) await tx.$queryRawUnsafe(`SELECT sync.fix_sequences()`);",
+        "      // Do not expire receipts by age alone: an unacknowledged journal transaction",
+        "      // can return after a long outage. Pruning needs a verified source-ack boundary.",
+        "      // Retention growth must be monitored until checkpoint-based GC is implemented.",
+        "    },{timeout:120_000,maxWait:10_000});"
+      ]
+    }
+  ]
+}
