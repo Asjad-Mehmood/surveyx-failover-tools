@@ -67,6 +67,8 @@ export async function recordProductionShadow(source:PrismaClient,target:PrismaCl
     await limit(tt,false);
     const m=await tt.$queryRawUnsafe<{value:string}[]>("SELECT value FROM sync.meta WHERE key='mode' FOR SHARE NOWAIT");
     need(m[0]?.value==="replica","target_mode_changed_after_commit");
+    const observed=Object.fromEntries((await tt.$queryRawUnsafe<Row[]>("SELECT key,value FROM sync.meta WHERE key IN ('node','epoch')")).map(r=>[r.key,r.value]));
+    need(observed.node===e.targetNode&&observed.epoch===e.targetEpoch,"target_identity_changed_after_commit");
     return (await tt.$queryRawUnsafe<{value:string}[]>("SELECT value FROM sync.meta WHERE key=$1",key))[0]?.value;
    },{maxWait:500,timeout:1500,isolationLevel:"ReadCommitted"});
    need(readback===saved,"target_readback_unconfirmed");
