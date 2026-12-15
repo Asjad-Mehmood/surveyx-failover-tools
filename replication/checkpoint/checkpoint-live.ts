@@ -7,6 +7,7 @@ type Tx=Prisma.TransactionClient;
 export type ShadowInput={sourceDb:string;sourceNode:string;targetNode:string;sourceEpoch:string;targetEpoch:string;holder:string;runId:string;tables:number};
 type Row={key:string;value:string|null};
 const key="checkpoint_shadow_v1";
+export const READBACK_KEY="checkpoint_shadow_readback_v1";
 const epoch=(v:string)=>/^(0|[1-9][0-9]{0,18})$/.test(v)&&BigInt(v)<=BigInt("9223372036854775807");
 const hash=(v:string)=>createHash("sha256").update(v).digest("hex");
 class Hold extends Error{}
@@ -32,7 +33,7 @@ async function inspect(tx:Tx,mode:string,node:string,e:string,tables:number,dbNa
 }
 export async function recordProductionShadow(source:PrismaClient,target:PrismaClient,e:ShadowInput){
  try{
-  need(e.sourceDb==="surveyx_primary"||e.sourceDb==="sx_checkpoint_src","unexpected_source_database");
+  need((e.sourceDb==="surveyx_primary"&&e.tables===69)||(process.env.NODE_ENV==="test"&&e.sourceDb==="sx_checkpoint_src"&&e.tables===2),"unexpected_source_database_or_table_count");
   need(e.sourceNode&&e.targetNode&&e.sourceNode!==e.targetNode&&epoch(e.sourceEpoch)&&e.sourceEpoch!=="0"&&epoch(e.targetEpoch)&&e.holder&&e.runId&&Number.isSafeInteger(e.tables)&&e.tables>0,"invalid_expected_identity");
   const receipt=await source.$transaction(async st=>{
    await limit(st,true);
@@ -43,7 +44,7 @@ export async function recordProductionShadow(source:PrismaClient,target:PrismaCl
    need(boundary&&!boundary.pending&&/^[1-9][0-9]*$/.test(boundary.ms)&&boundary.snapshot,"source_boundary_unavailable");
    const saved=await target.$transaction(async tt=>{
     await limit(tt,false);
-    const t=await inspect(tt,"replica",e.targetNode,e.targetEpoch,e.tables);
+    const t=await inspect(tt,"replica",e.targetNode,e.targetEpoch,e.tables,e.sourceDb==="sx_checkpoint_src"?"sx_checkpoint_dst":undefined);
     need(t.schemaSha256===s.schemaSha256,"schema_mismatch");
     await tt.$executeRawUnsafe("SET LOCAL synchronous_commit='on'");
     const d=(await tt.$queryRawUnsafe<{fsync:string;commit:string}[]>("SELECT current_setting('fsync') AS fsync,current_setting('synchronous_commit') AS commit"))[0];
@@ -72,6 +73,11 @@ export async function recordProductionShadow(source:PrismaClient,target:PrismaCl
     return (await tt.$queryRawUnsafe<{value:string}[]>("SELECT value FROM sync.meta WHERE key=$1",key))[0]?.value;
    },{maxWait:500,timeout:1500,isolationLevel:"ReadCommitted"});
    need(readback===saved,"target_readback_unconfirmed");
+   // Store a local readback marker only after the standby commit was confirmed.
+   // If this transaction fails, no new local marker exists. A stale marker is not proof.
+   await st.$executeRawUnsafe("SET LOCAL synchronous_commit='on'");
+   const n=await st.$executeRawUnsafe("INSERT INTO sync.meta(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",READBACK_KEY,saved);
+   need(n===1,"local_readback_marker_unconfirmed");
    return JSON.parse(saved);
   },{maxWait:500,timeout:6500,isolationLevel:"ReadCommitted"});
   return {status:"shadow_recorded" as const,receipt};
